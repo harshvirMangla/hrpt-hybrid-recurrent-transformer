@@ -1,0 +1,123 @@
+#!/bin/bash
+#PBS -N hrpt_phase2
+#PBS -q workq
+#PBS -l select=1:ncpus=32:ngpus=1
+#PBS -l walltime=48:00:00
+#PBS -j oe
+#PBS -o output_hrpt_phase2.log
+
+echo "Job started: $(date)"
+echo "PBS Job ID: $PBS_JOBID"
+echo "Host: $(hostname)"
+echo "Working dir: $PBS_O_WORKDIR"
+
+cd "$PBS_O_WORKDIR" || { echo "ERROR: cannot cd to PBS_O_WORKDIR"; exit 1; }
+
+source /apps/compilers/anaconda3/etc/profile.d/conda.sh
+
+conda activate hrpt 2>/dev/null
+if [ $? -ne 0 ]; then
+    echo "ERROR: conda env 'hrpt' not found."
+    exit 1
+fi
+
+# set to your cluster's GPU UUID, e.g. from `nvidia-smi -L`
+export CUDA_VISIBLE_DEVICES=0
+
+echo "GPU:"
+nvidia-smi --query-gpu=name,memory.total,memory.free,utilization.gpu --format=csv,noheader -i 0
+
+UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader -i 0 | tr -d ' %')
+if [ "$UTIL" -gt 20 ]; then
+    echo "ERROR: GPU already in use ($UTIL%). Aborting."
+    exit 1
+fi
+
+echo ""
+python3 --version
+python3 -c "
+import torch
+print('PyTorch:', torch.__version__)
+print('CUDA:', torch.cuda.is_available())
+if torch.cuda.is_available():
+    p = torch.cuda.get_device_properties(0)
+    print('GPU:', p.name, round(p.total_memory / 1e9, 1), 'GB')
+"
+
+DATA_DIR="$HOME/hrpt_data"
+PHASE1_CKPT="$HOME/hrpt_results/checkpoints/best.pt"
+EXP_NAME="exp1"
+RESULTS_ROOT="$HOME/hrpt_results_phase2/$EXP_NAME"
+
+mkdir -p "$RESULTS_ROOT/checkpoints"
+mkdir -p "$RESULTS_ROOT/logs"
+
+ln -sfn "$RESULTS_ROOT/checkpoints" "$PBS_O_WORKDIR/hrpt_phase2_checkpoints"
+ln -sfn "$RESULTS_ROOT/logs"        "$PBS_O_WORKDIR/hrpt_phase2_logs"
+
+if [ ! -f "$DATA_DIR/train.bin" ]; then
+    echo "ERROR: train.bin not found at $DATA_DIR. Run prepare_data.py on the login node first."
+    exit 1
+fi
+
+if [ ! -f "$PHASE1_CKPT" ]; then
+    echo "ERROR: Phase 1 checkpoint not found at $PHASE1_CKPT"
+    exit 1
+fi
+
+echo ""
+echo "Data dir: $DATA_DIR"
+echo "Results dir: $RESULTS_ROOT"
+echo "Phase 1 ckpt: $PHASE1_CKPT"
+df -h "$HOME"
+echo ""
+
+echo "Dry-run check..."
+python3 train_hrpt.py \
+    --dry-run \
+    --data-dir "$DATA_DIR" \
+    --results-dir "$RESULTS_ROOT" \
+    --phase2 \
+    --compile
+if [ $? -ne 0 ]; then
+    echo "ERROR: dry-run failed. Aborting."
+    exit 1
+fi
+echo "Dry-run OK."
+echo ""
+
+LATEST_CKPT="$RESULTS_ROOT/checkpoints/latest.pt"
+if [ -f "$LATEST_CKPT" ]; then
+    echo "Resuming from existing Phase 2 checkpoint: $LATEST_CKPT"
+    python3 train_hrpt.py \
+        --experiment-name "$EXP_NAME" \
+        --data-dir        "$DATA_DIR" \
+        --resume \
+        --resume-ckpt     "$LATEST_CKPT" \
+        --total-tokens    6000000000 \
+        --phase2 \
+        --compile
+else
+    echo "Starting Phase 2 from Phase 1 best checkpoint: $PHASE1_CKPT"
+    python3 train_hrpt.py \
+        --experiment-name "$EXP_NAME" \
+        --data-dir        "$DATA_DIR" \
+        --resume \
+        --resume-ckpt     "$PHASE1_CKPT" \
+        --total-tokens    6000000000 \
+        --phase2 \
+        --compile
+fi
+
+TRAIN_EXIT=$?
+echo ""
+if [ $TRAIN_EXIT -ne 0 ]; then
+    echo "WARNING: train_hrpt.py exited with code $TRAIN_EXIT"
+fi
+
+echo "Results in: $RESULTS_ROOT"
+echo "checkpoints/ - step_*.pt, best.pt, final.pt, latest.pt"
+echo "logs/ - train.csv, val.csv, state.json"
+echo "config.json - full hyperparameter snapshot"
+echo ""
+echo "Job finished: $(date)"

@@ -1,0 +1,76 @@
+#!/bin/bash
+#PBS -N hrpt_finetune
+#PBS -q workq
+#PBS -l select=1:ncpus=32:ngpus=1
+#PBS -l walltime=08:00:00
+#PBS -j oe
+#PBS -o output_hrpt_finetune.log
+
+echo "Job started: $(date)"
+echo "PBS Job ID: $PBS_JOBID"
+echo "Host: $(hostname)"
+
+cd "$PBS_O_WORKDIR" || { echo "ERROR: cannot cd to PBS_O_WORKDIR"; exit 1; }
+
+source /apps/compilers/anaconda3/etc/profile.d/conda.sh
+conda activate hrpt 2>/dev/null || { echo "ERROR: conda env 'hrpt' not found."; exit 1; }
+
+# set to your cluster's GPU UUID, e.g. from `nvidia-smi -L`
+export CUDA_VISIBLE_DEVICES=0
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader -i 0 | tr -d ' %')
+if [ "$UTIL" -gt 20 ]; then
+    echo "ERROR: GPU already in use ($UTIL%). Aborting."; exit 1
+fi
+
+echo "GPU:"
+nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader -i 0
+
+DATA_DIR="$HOME/hrpt_data/finetune"
+RESULTS_DIR="$HOME/hrpt_results_final/finetune"
+BASE_CKPT="$HOME/hrpt_results_final/pretrain/checkpoints/best.pt"
+
+if [ ! -f "$BASE_CKPT" ]; then
+    echo "ERROR: base checkpoint not found at $BASE_CKPT"; exit 1
+fi
+echo "Base checkpoint: $BASE_CKPT"
+
+if [ ! -f "$DATA_DIR/train.bin" ]; then
+    echo "ERROR: finetune data not found at $DATA_DIR/train.bin"; exit 1
+fi
+echo "Data: $(python3 -c "import numpy as np; n=len(np.memmap('$DATA_DIR/train.bin',dtype='uint16',mode='r')); print(f'{n/1e6:.0f}M tokens')")"
+
+echo ""
+echo "Dry-run check..."
+python3 train_hrpt.py \
+    --dry-run \
+    --data-dir    "$DATA_DIR" \
+    --results-dir "$RESULTS_DIR"
+if [ $? -ne 0 ]; then echo "ERROR: dry-run failed."; exit 1; fi
+echo "Dry-run OK."
+
+echo ""
+echo "Starting fine-tune..."
+python3 train_hrpt.py \
+    --results-dir    "$RESULTS_DIR" \
+    --data-dir       "$DATA_DIR" \
+    --resume \
+    --resume-ckpt    "$BASE_CKPT" \
+    --model-only \
+    --total-tokens   300000000 \
+    --micro-batch    8 \
+    --grad-accum     32 \
+    --warmup-steps   50 \
+    --lr-max         2e-4
+
+TRAIN_EXIT=$?
+echo ""
+if [ $TRAIN_EXIT -ne 0 ]; then
+    echo "WARNING: fine-tune exited with code $TRAIN_EXIT"
+else
+    echo "Fine-tune complete."
+fi
+
+echo "Results in: $RESULTS_DIR"
+echo "Job finished: $(date)"

@@ -1,0 +1,23 @@
+{
+  "timestamp": "2026-05-04T14:12:59",
+  "git_commit": "unknown",
+  "micro_batch": 8,
+  "grad_accum": 32,
+  "lr_max": 0.0002,
+  "lr_min": 4e-05,
+  "warmup_steps": 50,
+  "weight_decay": 0.1,
+  "grad_clip": 1.0,
+  "seq_len": 2048,
+  "vocab_size": 50304,
+  "n_params_m": 345.1,
+  "total_steps": 572,
+  "mtp_weight": 0.3,
+  "results_dir": "/Data1/cse_FA0509/hrpt_results_final/finetune",
+  "data_dir": "/Data1/cse_FA0509/hrpt_data/finetune",
+  "resume": true,
+  "resume_ckpt": "/Data1/cse_FA0509/hrpt_results_final/pretrain/checkpoints/best.pt",
+  "total_tokens": 300000000,
+  "phase2": false,
+  "compile": false
+}

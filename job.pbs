@@ -1,0 +1,102 @@
+#!/bin/bash
+#PBS -N htsr_bakeoff_r2
+#PBS -q workq
+#PBS -l select=1:ncpus=32:ngpus=1
+#PBS -l walltime=10:00:00
+#PBS -j oe
+#PBS -o output_bakeoff_r2.log
+
+
+echo "===== Job started: $(date) ====="
+echo "PBS Job ID: $PBS_JOBID"
+echo "Running on: $(hostname)"
+echo "Working dir: $PBS_O_WORKDIR"
+
+cd "$PBS_O_WORKDIR" || { echo "ERROR: cannot cd to PBS_O_WORKDIR"; exit 1; }
+
+source /apps/compilers/anaconda3/etc/profile.d/conda.sh
+
+conda activate bakeoff 2>/dev/null
+if [ $? -ne 0 ]; then
+    echo "ERROR: conda env 'bakeoff' not found."
+    echo "Run these commands on the login node first:"
+    echo "  conda create -n bakeoff python=3.10 -y"
+    echo "  conda activate bakeoff"
+    echo "  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121"
+    echo "  pip install matplotlib pandas numpy"
+    exit 1
+fi
+
+# set to your cluster's GPU UUID, e.g. from `nvidia-smi -L`
+export CUDA_VISIBLE_DEVICES=0
+
+echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"
+echo ""
+
+nvidia-smi --query-gpu=name,memory.total,memory.free,utilization.gpu,uuid \
+           --format=csv,noheader -i 0
+
+echo ""
+echo "===== Python / PyTorch environment ====="
+python3 --version
+python3 -c "
+import torch
+print('PyTorch:', torch.__version__)
+print('CUDA avail:', torch.cuda.is_available())
+if torch.cuda.is_available():
+    p = torch.cuda.get_device_properties(0)
+    print('GPU name:', p.name)
+    print('VRAM:', round(p.total_memory / 1e9, 1), 'GB')
+"
+
+DATA_DIR="$HOME/htsr_results_r2/cifar100"
+RESULTS_ROOT="$HOME/htsr_results_r2"
+
+mkdir -p "$DATA_DIR"
+mkdir -p "$RESULTS_ROOT/logs"
+mkdir -p "$RESULTS_ROOT/checkpoints"
+mkdir -p "$RESULTS_ROOT/results"
+
+ln -sfn "$RESULTS_ROOT/logs" "$PBS_O_WORKDIR/logs"
+ln -sfn "$RESULTS_ROOT/checkpoints" "$PBS_O_WORKDIR/checkpoints"
+ln -sfn "$RESULTS_ROOT/results" "$PBS_O_WORKDIR/results"
+
+echo "Dataset dir: $DATA_DIR"
+echo "Results root: $RESULTS_ROOT"
+df -h "$HOME"
+echo ""
+
+echo "===== Dry-run smoke test ====="
+python3 train.py --dry-run --data-dir "$DATA_DIR"
+DRY_RUN_EXIT=$?
+if [ $DRY_RUN_EXIT -ne 0 ]; then
+    echo "ERROR: dry-run failed (exit $DRY_RUN_EXIT). Aborting job."
+    exit $DRY_RUN_EXIT
+fi
+echo "Dry-run OK."
+echo ""
+
+echo "===== Training ====="
+python3 train.py \
+    --data-dir "$DATA_DIR" \
+    --ckpt-dir "$RESULTS_ROOT/checkpoints"
+
+TRAIN_EXIT=$?
+echo ""
+if [ $TRAIN_EXIT -ne 0 ]; then
+    echo "WARNING: train.py exited with code $TRAIN_EXIT. Check $RESULTS_ROOT/logs/ before plotting."
+fi
+
+echo "===== Generating figures ====="
+python3 plot.py \
+    --logs-dir "$RESULTS_ROOT/logs" \
+    --out-dir "$RESULTS_ROOT/results"
+
+echo ""
+
+echo "All outputs are in: $RESULTS_ROOT"
+echo "logs/ - per-epoch and per-batch CSVs for all 4 runs"
+echo "checkpoints/ - best model .pt files (one per run)"
+echo "results/ - figures (fig_loss.png, fig_acc.png, fig_speed.png)"
+echo ""
+echo "===== Job finished: $(date) ====="

@@ -1,0 +1,181 @@
+#!/bin/bash
+#PBS -N hrpt_final
+#PBS -q workq
+#PBS -l select=1:ncpus=32:ngpus=1
+#PBS -l walltime=24:00:00
+#PBS -j oe
+#PBS -o output_hrpt_final.log
+
+echo "=========================================="
+echo "Job started: $(date)"
+echo "PBS Job ID: $PBS_JOBID"
+echo "Host: $(hostname)"
+echo "Working dir: $PBS_O_WORKDIR"
+echo "=========================================="
+
+cd "$PBS_O_WORKDIR" || { echo "ERROR: cannot cd to PBS_O_WORKDIR"; exit 1; }
+
+source /apps/compilers/anaconda3/etc/profile.d/conda.sh
+conda activate hrpt 2>/dev/null
+if [ $? -ne 0 ]; then
+    echo "ERROR: conda env 'hrpt' not found."
+    exit 1
+fi
+
+# set to your cluster's GPU UUID, e.g. from `nvidia-smi -L`
+export CUDA_VISIBLE_DEVICES=0
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+echo ""
+echo "GPU:"
+nvidia-smi --query-gpu=name,memory.total,memory.free,utilization.gpu --format=csv,noheader -i 0
+
+UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader -i 0 | tr -d ' %')
+if [ "$UTIL" -gt 20 ]; then
+    echo "ERROR: GPU already in use ($UTIL%). Aborting."
+    exit 1
+fi
+
+echo ""
+python3 --version
+python3 -c "
+import torch
+print('PyTorch:', torch.__version__)
+print('CUDA:', torch.cuda.is_available())
+if torch.cuda.is_available():
+    p = torch.cuda.get_device_properties(0)
+    print('GPU:', p.name, round(p.total_memory / 1e9, 1), 'GB')
+"
+
+echo ""
+echo "=========================================="
+echo "STAGE 1: Pre-train +1.5B tokens (FineWeb)"
+echo "=========================================="
+
+PRETRAIN_DATA="$HOME/hrpt_data"
+STAGE1_DIR="$HOME/hrpt_results_final/pretrain"
+mkdir -p "$STAGE1_DIR/checkpoints" "$STAGE1_DIR/logs"
+
+if [ ! -f "$PRETRAIN_DATA/train.bin" ]; then
+    echo "ERROR: $PRETRAIN_DATA/train.bin not found."
+    exit 1
+fi
+echo "Train data: $(python3 -c "import numpy as np; n=len(np.memmap('$PRETRAIN_DATA/train.bin',dtype='uint16',mode='r')); print(f'{n/1e9:.3f}B tokens')")"
+
+STAGE1_LATEST="$STAGE1_DIR/checkpoints/latest.pt"
+PHASE2_LATEST="$HOME/hrpt_results_phase2/exp1/checkpoints/latest.pt"
+PHASE1_BEST="$HOME/hrpt_results/checkpoints/best.pt"
+
+if [ -f "$STAGE1_LATEST" ]; then
+    S1_CKPT="$STAGE1_LATEST"
+    echo "Stage 1 checkpoint: final/pretrain latest ($STAGE1_LATEST)"
+elif [ -f "$PHASE2_LATEST" ]; then
+    S1_CKPT="$PHASE2_LATEST"
+    echo "Stage 1 checkpoint: Phase 2 latest ($PHASE2_LATEST)"
+elif [ -f "$PHASE1_BEST" ]; then
+    S1_CKPT="$PHASE1_BEST"
+    echo "Stage 1 checkpoint: Phase 1 best ($PHASE1_BEST)"
+else
+    echo "ERROR: no checkpoint found for Stage 1."
+    exit 1
+fi
+
+echo ""
+echo "Dry-run check (Stage 1)..."
+python3 train_hrpt.py \
+    --dry-run \
+    --data-dir    "$PRETRAIN_DATA" \
+    --results-dir "$STAGE1_DIR" \
+    --phase2
+if [ $? -ne 0 ]; then
+    echo "ERROR: Stage 1 dry-run failed. Aborting."
+    exit 1
+fi
+echo "Dry-run OK."
+echo ""
+
+echo "Starting Stage 1..."
+python3 train_hrpt.py \
+    --results-dir  "$STAGE1_DIR" \
+    --data-dir     "$PRETRAIN_DATA" \
+    --resume \
+    --resume-ckpt  "$S1_CKPT" \
+    --total-tokens 3500000000 \
+    --phase2
+
+S1_EXIT=$?
+echo ""
+if [ $S1_EXIT -ne 0 ]; then
+    echo "WARNING: Stage 1 exited with code $S1_EXIT"
+else
+    echo "Stage 1 complete."
+fi
+
+STAGE1_BEST="$STAGE1_DIR/checkpoints/best.pt"
+if [ ! -f "$STAGE1_BEST" ]; then
+    echo "ERROR: Stage 1 best.pt not found - cannot proceed to fine-tune."
+    exit 1
+fi
+
+echo ""
+echo "=========================================="
+echo "STAGE 2: Fine-tune 100M tokens (Wikipedia)"
+echo "=========================================="
+
+FINETUNE_DATA="$HOME/hrpt_data/finetune"
+STAGE2_DIR="$HOME/hrpt_results_final/finetune"
+mkdir -p "$STAGE2_DIR/checkpoints" "$STAGE2_DIR/logs"
+
+if [ ! -f "$FINETUNE_DATA/train.bin" ]; then
+    echo "ERROR: $FINETUNE_DATA/train.bin not found."
+    echo "       Run 'python3 prepare_finetune.py' on the login node first."
+    exit 1
+fi
+echo "Finetune data: $(python3 -c "import numpy as np; n=len(np.memmap('$FINETUNE_DATA/train.bin',dtype='uint16',mode='r')); print(f'{n/1e6:.0f}M tokens')")"
+
+STAGE2_LATEST="$STAGE2_DIR/checkpoints/latest.pt"
+
+if [ -f "$STAGE2_LATEST" ]; then
+    echo "Stage 2 checkpoint: finetune latest - resuming"
+    python3 train_hrpt.py \
+        --results-dir  "$STAGE2_DIR" \
+        --data-dir     "$FINETUNE_DATA" \
+        --resume \
+        --resume-ckpt  "$STAGE2_LATEST" \
+        --total-tokens 100000000 \
+        --micro-batch  32 \
+        --grad-accum   8 \
+        --warmup-steps 50 \
+        --lr-max       2e-4 \
+        --no-checkpointing
+else
+    echo "Stage 2 checkpoint: Stage 1 best - fresh fine-tune (weights only)"
+    python3 train_hrpt.py \
+        --results-dir  "$STAGE2_DIR" \
+        --data-dir     "$FINETUNE_DATA" \
+        --resume \
+        --resume-ckpt  "$STAGE1_BEST" \
+        --model-only \
+        --total-tokens 100000000 \
+        --micro-batch  32 \
+        --grad-accum   8 \
+        --warmup-steps 50 \
+        --lr-max       2e-4 \
+        --no-checkpointing
+fi
+
+S2_EXIT=$?
+echo ""
+if [ $S2_EXIT -ne 0 ]; then
+    echo "WARNING: Stage 2 exited with code $S2_EXIT"
+else
+    echo "Stage 2 complete."
+fi
+
+echo ""
+echo "=========================================="
+echo "RESULTS"
+echo "Stage 1 (pre-train): $STAGE1_DIR"
+echo "Stage 2 (fine-tune): $STAGE2_DIR"
+echo "=========================================="
+echo "Job finished: $(date)"

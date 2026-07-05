@@ -1,0 +1,9 @@
+{
+  "step": 572,
+  "total_steps": 572,
+  "tokens_seen": 299892736,
+  "tokens_seen_b": 0.2999,
+  "best_val_loss": 4.86745,
+  "last_checkpoint": "/Data1/cse_FA0509/hrpt_results_final/finetune/checkpoints/final.pt",
+  "status": "done"
+}

@@ -1,0 +1,26 @@
+{
+  "adamw": {
+    "status": "done",
+    "best_val_acc": 54.59,
+    "completed_epochs": 200,
+    "time_to_target": null
+  },
+  "muon": {
+    "status": "done",
+    "best_val_acc": 57.41,
+    "completed_epochs": 200,
+    "time_to_target": null
+  },
+  "muon_xsam": {
+    "status": "done",
+    "best_val_acc": 58.61,
+    "completed_epochs": 200,
+    "time_to_target": null
+  },
+  "htmuon_xsam": {
+    "status": "done",
+    "best_val_acc": 58.92,
+    "completed_epochs": 200,
+    "time_to_target": null
+  }
+}

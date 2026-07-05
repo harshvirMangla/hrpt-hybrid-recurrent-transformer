@@ -1,0 +1,106 @@
+#!/bin/bash
+#PBS -N hrpt_200m
+#PBS -q workq
+#PBS -l select=1:ncpus=32:ngpus=1
+#PBS -l walltime=24:00:00
+#PBS -j oe
+#PBS -o output_hrpt.log
+
+echo "Job started: $(date)"
+echo "PBS Job ID: $PBS_JOBID"
+echo "Host: $(hostname)"
+echo "Working dir: $PBS_O_WORKDIR"
+
+cd "$PBS_O_WORKDIR" || { echo "ERROR: cannot cd to PBS_O_WORKDIR"; exit 1; }
+
+source /apps/compilers/anaconda3/etc/profile.d/conda.sh
+
+conda activate hrpt 2>/dev/null
+if [ $? -ne 0 ]; then
+    echo "ERROR: conda env 'hrpt' not found."
+    echo "Run on the login node first:"
+    echo "conda create -n hrpt python=3.10 -y"
+    echo "conda activate hrpt"
+    echo "pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121"
+    echo "pip install datasets transformers sentencepiece matplotlib pandas numpy"
+    exit 1
+fi
+
+# set to your cluster's GPU UUID, e.g. from `nvidia-smi -L`
+export CUDA_VISIBLE_DEVICES=0
+
+echo "GPU:"
+nvidia-smi --query-gpu=name,memory.total,memory.free,utilization.gpu --format=csv,noheader -i 0
+
+UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader -i 0 | tr -d ' %')
+if [ "$UTIL" -gt 20 ]; then
+    echo "ERROR: GPU already in use ($UTIL%). Aborting."
+    exit 1
+fi
+
+echo ""
+python3 --version
+python3 -c "
+import torch
+print('PyTorch:', torch.__version__)
+print('CUDA:', torch.cuda.is_available())
+if torch.cuda.is_available():
+    p = torch.cuda.get_device_properties(0)
+    print('GPU:', p.name, round(p.total_memory / 1e9, 1), 'GB')
+"
+
+DATA_DIR="$HOME/hrpt_data"
+RESULTS_ROOT="$HOME/hrpt_results"
+
+mkdir -p "$DATA_DIR"
+mkdir -p "$RESULTS_ROOT/checkpoints"
+mkdir -p "$RESULTS_ROOT/logs"
+
+ln -sfn "$RESULTS_ROOT/checkpoints" "$PBS_O_WORKDIR/hrpt_checkpoints"
+ln -sfn "$RESULTS_ROOT/logs" "$PBS_O_WORKDIR/hrpt_logs"
+
+if [ ! -f "$DATA_DIR/train.bin" ]; then
+    echo "train.bin not found: running prepare_data.py (needs internet)..."
+    python3 prepare_data.py --data-dir "$DATA_DIR"
+    if [ $? -ne 0 ]; then
+        echo "ERROR: data preparation failed."
+        echo "Run 'python3 prepare_data.py --data-dir ~/hrpt_data' on the login node first."
+        exit 1
+    fi
+fi
+
+echo ""
+echo "Data dir: $DATA_DIR"
+echo "Results dir: $RESULTS_ROOT"
+df -h "$HOME"
+echo ""
+
+echo "Dry-run check..."
+python3 train_hrpt.py --dry-run --data-dir "$DATA_DIR" --results-dir "$RESULTS_ROOT"
+if [ $? -ne 0 ]; then
+    echo "ERROR: dry run failed. Aborting."
+    exit 1
+fi
+echo "Dry-run OK."
+echo ""
+
+echo "Starting training..."
+python3 train_hrpt.py \
+    --data-dir    "$DATA_DIR"    \
+    --results-dir "$RESULTS_ROOT" \
+    --resume
+
+TRAIN_EXIT=$?
+echo ""
+if [ $TRAIN_EXIT -ne 0 ]; then
+    echo "WARNING: train_hrpt.py exited with code $TRAIN_EXIT"
+fi
+
+echo "Results in: $RESULTS_ROOT"
+echo "checkpoints/ :step_*.pt, best.pt, final.pt, latest.pt"
+echo "logs/ :train.csv, val.csv, state.json"
+echo ""
+echo "To resume: cd ~/hrpt_project && qsub job_hrpt.pbs"
+echo "To download: scp -r <user>@<cluster-host>:~/hrpt_results ~/Desktop/hrpt_results"
+echo ""
+echo "Job finished: $(date)"

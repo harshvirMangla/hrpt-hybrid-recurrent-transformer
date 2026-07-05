@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+.venv/
+*.pt
+*.safetensors
+hrpt_data/
+hrpt_results/
+results/
+wandb/
